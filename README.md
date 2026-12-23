@@ -15,7 +15,7 @@ Runs entirely on free-tier services.
 - Upload a PDF (or use the sample documents) and ask questions in plain English
 - Answers are generated **only from the document's content**, with numbered citations (file and page)
 - Says *"I couldn't find that in the document"* instead of guessing
-- Each visitor gets a private session: uploads are invisible to others and auto-deleted after 24 hours
+- Each visitor gets a private session: uploads are invisible to others, and files older than 24 hours are deleted the next time a visitor uploads one
 
 ## How it works
 
@@ -52,31 +52,27 @@ flowchart LR
 | UI | Streamlit |
 | API (optional) | FastAPI + Uvicorn |
 | Hosting | Streamlit Community Cloud + Neon (free tiers) |
-| Containers | Docker, Docker Compose |
+| Local database | pgvector in a Docker container |
 
 ## Design decisions
 
 - **One database for everything.** Text, metadata and vectors live in PostgreSQL, so retrieval can use ordinary SQL (joins, filters, transactions) instead of a separate vector service.
 - **Chunks never cross page boundaries**, so every citation points to an exact page.
 - **Per-session isolation.** Each upload is stamped with a session ID and every search is filtered by it, alongside shared sample documents.
-- **Guardrails for a public demo:** file-size, page-count and documents-per-session limits, a global storage cap, and automatic cleanup of old uploads.
-- **Reliability:** transient Gemini errors (429/5xx) are retried with exponential backoff; users see friendly messages instead of stack traces.
+- **Guardrails for a public demo:** file-size, page-count and documents-per-session limits, a global storage cap, and cleanup of expired uploads whenever a visitor adds a file.
+- **Error handling:** Gemini errors, such as an exhausted quota, are caught and shown as friendly messages instead of stack traces.
 - **Secrets** are kept out of the code (`.env` locally, the host's secrets store when deployed).
 - **Hosting choice:** I evaluated free options at build time (Nov 2026). Hugging Face Spaces now requires a paid plan for Docker apps, so I chose Neon (free Postgres with pgvector) and Streamlit Community Cloud.
 
 ## Run it locally
 
-**Option A: Docker Compose** (needs Docker Desktop)
+You need Python 3.12, a Gemini API key and PostgreSQL with pgvector. With Docker, this starts the database:
 
 ```bash
-cp .env.example .env        # add your GEMINI_API_KEY and GEMINI_MODEL
-docker compose up --build
-docker compose exec app python ingest.py data/your-sample.pdf
+docker run -d --name rag-db -e POSTGRES_PASSWORD=choose-a-password -p 127.0.0.1:5432:5432 pgvector/pgvector:pg17
 ```
 
-Open http://localhost:8501
-
-**Option B: Python**
+For that container, `DATABASE_URL` in `.env` is `postgresql://postgres:choose-a-password@localhost:5432/postgres`.
 
 ```bash
 python -m venv .venv
@@ -89,6 +85,22 @@ python -m streamlit run streamlit_app.py
 
 The optional FastAPI service (`pip install -r requirements-api.txt`, then `python -m uvicorn app.main:app --reload`) exposes `/health`, `/documents`, `/upload` and `/ask`; the matching UI is `streamlit_app_api.py`.
 
+## Evaluation
+
+`evaluate.py` measures the steps before Gemini on the public SQuAD 1.1 dev set: 2,067 passages in 48 documents and 1,000 randomly chosen questions. Results on one laptop (AMD Ryzen 5 5500U, no GPU):
+
+| Measure | Result |
+|---|---|
+| Correct passage in the top 1 / 3 / 5 | 62.1% / 79.8% / 84.9% |
+| MRR@5 | 0.713 |
+| Retrieval time (embed the question, connect, search) | p50 85 ms, p95 101 ms |
+| Ingesting a 60-page PDF (174 chunks) | 8.5 s |
+| Another visitor's chunks returned in 1,000 searches | 0 |
+
+These are local results, not measurements of the hosted demo, and they do not cover the quality of Gemini's answers. SQuAD questions often reuse the passage's words, so other documents may give different results. At this size (2,487 chunks), PostgreSQL chose an exact scan over the HNSW index.
+
+The commands to repeat it are at the top of `evaluate.py`. It uses its own local database and never the one in `.env`.
+
 ## Project structure
 
 ```
@@ -99,12 +111,13 @@ app/
   embedder.py        embedding model
   database.py        PostgreSQL + pgvector access
   ingest_service.py  ingestion pipeline with limits
-  llm.py             prompt building and Gemini calls with retry
+  llm.py             prompt building and Gemini calls
   rag.py             question -> answer pipeline
   main.py            FastAPI service
 streamlit_app.py     hosted UI (direct mode, per-visitor sessions)
 streamlit_app_api.py UI that talks to the FastAPI service
 ingest.py, ask.py, search_docs.py   command-line tools
+evaluate.py          retrieval quality, speed and isolation measurements
 ```
 
 ## Limitations and next steps
